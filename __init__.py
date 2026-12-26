@@ -18,6 +18,7 @@ from . import ba_mouth
 from . import ba_ch_materials
 from . import ba_rigify
 from . import ba_eye_controls
+from . import ba_face_controls
 from .ba_utils import refresh_view_layer
 from .ba_textures import MaterialSetupError, load_selected_images
 
@@ -123,13 +124,18 @@ class BA_OT_convert_to_rigify(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     include_eye_controls: BoolProperty(name="Include Eye Controls", default=True)
+    include_face_controls: BoolProperty(name="Include Face Control Board", default=False)
 
     def execute(self, context):
         if not self.properties.is_property_set("include_eye_controls"):
             self.include_eye_controls = context.scene.ba_include_eye_controls
+        if not self.properties.is_property_set("include_face_controls"):
+            self.include_face_controls = context.scene.ba_include_face_controls
         warnings = []
         try:
-            ba_rigify.run_convert_to_rigify(self.include_eye_controls, warnings)
+            ba_rigify.run_convert_to_rigify(
+                self.include_eye_controls, warnings, include_face_controls=self.include_face_controls,
+            )
         except ba_rigify.ConversionRecoveryError as exc:
             self.report({'WARNING'}, f'{exc}; use Undo to restore the previous state')
             return {'FINISHED'}
@@ -170,6 +176,33 @@ class BA_OT_generate_eye_controls(Operator):
         return {'FINISHED'} if created else {'CANCELLED'}
 
 
+class BA_OT_generate_face_controls(Operator):
+    bl_idname = "ba.generate_face_controls"
+    bl_label = "Generate Face Control Board"
+    bl_description = "Create or upgrade the eyebrow and eyelid control board"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        armatures = [obj for obj in context.selected_objects if obj.type == 'ARMATURE']
+        valid = len(armatures) == 1 and context.active_object == armatures[0] and context.mode in {'OBJECT', 'POSE'}
+        if not valid:
+            cls.poll_message_set("Select one active armature in Object or Pose Mode")
+        return valid
+
+    def execute(self, context):
+        try:
+            created = ba_face_controls.generate_face_controls(context, context.active_object)
+        except ba_face_controls.FaceControlRecoveryError as exc:
+            self.report({'WARNING'}, f'{exc}; use Undo to restore the previous state')
+            return {'FINISHED'}
+        except ba_face_controls.FaceControlError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Face controls generated" if created else "Face controls already exist")
+        return {'FINISHED'} if created else {'CANCELLED'}
+
+
 # ---------------- panel ----------------
 
 class BA_PT_panel(Panel):
@@ -192,8 +225,11 @@ class BA_PT_panel(Panel):
         rigify = layout.column(align=True)
         operator = rigify.operator("ba.convert_to_rigify", icon='ARMATURE_DATA')
         operator.include_eye_controls = context.scene.ba_include_eye_controls
+        operator.include_face_controls = context.scene.ba_include_face_controls
         rigify.prop(context.scene, "ba_include_eye_controls")
+        rigify.prop(context.scene, "ba_include_face_controls")
         rigify.operator("ba.generate_eye_controls", icon='HIDE_OFF')
+        rigify.operator("ba.generate_face_controls", icon='BONE_DATA')
         layout.operator("ba.set_color_management", icon='COLOR')
 
 
@@ -206,6 +242,7 @@ classes = (
     BA_OT_setup_mouth,
     BA_OT_convert_to_rigify,
     BA_OT_generate_eye_controls,
+    BA_OT_generate_face_controls,
     BA_OT_set_color_management,
     BA_PT_panel,
     ba_halo.BA_OT_halo_pick_image,
@@ -219,9 +256,14 @@ def register():
         name="Include Eye Controls", default=True,
         description="Add eye controls during Rigify conversion when compatible eye bones are available",
     )
+    bpy.types.Scene.ba_include_face_controls = BoolProperty(
+        name="Include Face Control Board", default=False,
+        description="Add eyebrow and eyelid controls during Rigify conversion. Existing boards are always preserved",
+    )
 
 
 def unregister():
+    del bpy.types.Scene.ba_include_face_controls
     del bpy.types.Scene.ba_include_eye_controls
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

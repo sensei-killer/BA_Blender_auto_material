@@ -353,7 +353,7 @@ def get_or_create_bone_collection(armature_data, name):
 
 def classify_extra_bone_collection(bone_name):
     lowered = bone_name.lower()
-    if any(token in lowered for token in ("eye", "eyebrow", "eyeblow", "mouth")):
+    if any(token in lowered for token in ("eye", "eyebrow", "eyeblow", "face", "mouth")):
         return "Face"
     if "hair" in lowered:
         return "Hair"

@@ -5,6 +5,7 @@ if __package__:
     from . import create_and_align_human_metarig as create_script
     from . import migrate_body_to_rig_auto as migrate_script
     from . import ba_eye_controls
+    from . import ba_face_controls
     from .ba_rigify_state import ConversionState, ConversionRecoveryError
 else:
     import sys
@@ -12,6 +13,7 @@ else:
     import create_and_align_human_metarig as create_script
     import migrate_body_to_rig_auto as migrate_script
     import ba_eye_controls
+    import ba_face_controls
     from ba_rigify_state import ConversionState, ConversionRecoveryError
 
 # One-click pipeline:
@@ -133,16 +135,20 @@ def preflight(source, meshes):
         raise RuntimeError('Enable the Rigify add-on before converting') from exc
 
 
-def main(include_eye_controls=True, warnings=None):
+def main(include_eye_controls=True, warnings=None, *, include_face_controls=False):
     source, meshes = require_selection()
     bpy.context.view_layer.update()
     preflight(source, meshes)
     eye_setup = ba_eye_controls.capture_setup(source)
+    face_setup = ba_face_controls.capture_setup(source)
     body_meshes = migrate_script.find_body_meshes_for_source(source, meshes)
     state = ConversionState(bpy.context, source, meshes, body_meshes)
     try:
         state.begin()
-        result = run_pipeline(source, meshes, body_meshes, include_eye_controls, eye_setup, warnings)
+        result = run_pipeline(
+            source, meshes, body_meshes, include_eye_controls, eye_setup, warnings, face_setup,
+            include_face_controls=include_face_controls,
+        )
     except Exception as exc:
         try:
             errors = state.rollback()
@@ -158,7 +164,8 @@ def main(include_eye_controls=True, warnings=None):
     return result
 
 
-def run_pipeline(source, meshes, ground_meshes=None, include_eye_controls=True, eye_setup=None, warnings=None):
+def run_pipeline(source, meshes, ground_meshes=None, include_eye_controls=True, eye_setup=None,
+                 warnings=None, face_setup=None, *, include_face_controls=False):
     print("\n=== Auto Rigify bind pipeline ===")
     print(f"Source armature: {source.name}")
     print(f"Meshes: {[mesh.name for mesh in meshes]}")
@@ -182,6 +189,18 @@ def run_pipeline(source, meshes, ground_meshes=None, include_eye_controls=True, 
             print(warning)
         else:
             ba_eye_controls.generate_eye_controls(bpy.context, generated_rig)
+    if face_setup is not None:
+        ba_face_controls.restore_migrated_controls(bpy.context, generated_rig, face_setup)
+    elif include_face_controls:
+        try:
+            ba_face_controls.validate_targets(generated_rig)
+        except ba_face_controls.FaceControlError as exc:
+            warning = f"Face control board skipped: {exc}"
+            if warnings is not None:
+                warnings.append(warning)
+            print(warning)
+        else:
+            ba_face_controls.generate_face_controls(bpy.context, generated_rig)
     hide_setup_armatures(source, metarig)
     select_only([generated_rig] + meshes, active=generated_rig)
     bpy.context.view_layer.update()
