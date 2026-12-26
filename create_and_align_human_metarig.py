@@ -1,4 +1,5 @@
 import bpy
+from types import SimpleNamespace
 from mathutils import Vector
 
 # Create a fresh Rigify Human metarig, remove face bones, then align it to the
@@ -21,7 +22,7 @@ STRUCTURAL_TOE_LENGTH = 0.06
 STRUCTURAL_TOE_ROOT_DISTANCE = 0.04
 
 REMOVE_FACE = True
-REMOVE_MISSING_OPTIONAL_FINGERS = True
+FINGER_PREFIXES = ("thumb", "f_index", "f_middle", "f_ring", "f_pinky")
 SPINE_001_HEIGHT_RATIO = 0.003
 SPINE_001_MIN_LENGTH = 0.003
 MIN_BONE_LENGTH = 0.001
@@ -84,7 +85,7 @@ def align_metarig_object_to_source(source, metarig):
     report["derived"].append(f"Aligned {metarig.name} object transform to {source.name}")
 
 
-def create_human_metarig(source):
+def create_human_metarig(source, unit_scale=1.0):
     output_name = output_name_for_source(source)
     archive_existing_output(output_name)
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -101,11 +102,7 @@ def create_human_metarig(source):
     obj.name = output_name
     obj.data.name = output_name
     align_metarig_object_to_source(source, obj)
-    obj.scale = (
-        obj.scale.x * INITIAL_METARIG_SCALE,
-        obj.scale.y * INITIAL_METARIG_SCALE,
-        obj.scale.z * INITIAL_METARIG_SCALE,
-    )
+    obj.scale = obj.scale * (INITIAL_METARIG_SCALE / unit_scale)
     bpy.context.view_layer.update()
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
@@ -305,20 +302,26 @@ def remove_bone_subtree(edit_bones, root_name, reason):
 
 
 def delete_missing_optional_fingers(source, edit_bones):
-    if not REMOVE_MISSING_OPTIONAL_FINGERS:
-        return
-    optional = [
-        ("L", "ring", "Bip001 L Finger3", "f_ring.01.L", "palm.03.L"),
-        ("L", "pinky", "Bip001 L Finger4", "f_pinky.01.L", "palm.04.L"),
-        ("R", "ring", "Bip001 R Finger3", "f_ring.01.R", "palm.03.R"),
-        ("R", "pinky", "Bip001 R Finger4", "f_pinky.01.R", "palm.04.R"),
-    ]
-    for side, label, source_root, finger_root, palm_root in optional:
-        if source.data.bones.get(source_root) is not None:
-            continue
-        reason = f"missing source {side} {label} finger"
-        remove_bone_subtree(edit_bones, finger_root, reason)
-        remove_bone_subtree(edit_bones, palm_root, reason)
+    for side in ("L", "R"):
+        present = {i for i in range(len(FINGER_PREFIXES)) if f"Bip001 {side} Finger{i}" in source.data.bones}
+        for i, prefix in enumerate(FINGER_PREFIXES):
+            if i not in present:
+                remove_bone_subtree(edit_bones, f"{prefix}.01.{side}", f"missing {side} {prefix}")
+
+        # Rigify's palm rig starts at palm.01 and needs at least one sibling.
+        # The thumb also lives under palm.01, so detach surviving digits first.
+        palms = present - {0}
+        if 1 not in palms or len(palms) < 2:
+            palms.clear()
+        for i in range(1, 5):
+            palm = edit_bones.get(f"palm.0{i}.{side}")
+            if palm is None or i in palms:
+                continue
+            for child in list(palm.children):
+                child.use_connect = False
+                child.parent = edit_bones[f"hand.{side}"]
+            report["deleted"].append(palm.name)
+            edit_bones.remove(palm)
 
 
 def align_spine(source, target, edit_bones, original_points):
@@ -451,12 +454,21 @@ def align_side(source, target, edit_bones, original_points, side, ground_z):
         src_head(source, finger2),
         src_head(source, finger3),
     ])
+    hand_head = src_head(source, hand)
+    if hand_tail is None:
+        hand_tail = src_head(source, f"Bip001 {src_side} Finger4")
+    if hand_tail is None:
+        # FBX hand tails can point across the wrist. Use their length, not their roll.
+        axis = hand_head - src_head(source, fore)
+        length = (src_tail(source, hand) - hand_head).length
+        hand_tail = hand_head + axis.normalized() * min(length, axis.length * 0.5)
+        report["derived"].append(f"hand{suffix} continues the forearm without fingers")
 
     align_chain(edit_bones, target, [
         (f"shoulder{suffix}", src_head(source, clav), src_head(source, upper)),
         (f"upper_arm{suffix}", src_head(source, upper), src_head(source, fore)),
         (f"forearm{suffix}", src_head(source, fore), src_head(source, hand)),
-        (f"hand{suffix}", src_head(source, hand), hand_tail),
+        (f"hand{suffix}", hand_head, hand_tail),
     ])
 
     thigh = f"Bip001 {src_side} Thigh"
@@ -476,7 +488,6 @@ def align_side(source, target, edit_bones, original_points, side, ground_z):
     thigh_head = src_head(source, thigh)
     set_edit_bone(edit_bones, target, f"pelvis{suffix}", pelvis_head, thigh_head, WORLD_Z)
 
-    hand_head = src_head(source, hand)
     palm_sources = {
         "palm.01": src_head(source, finger1),
         "palm.02": src_head(source, finger2),
@@ -497,16 +508,9 @@ def align_side(source, target, edit_bones, original_points, side, ground_z):
         set_edit_bone_by_direction(edit_bones, target, original_points, name, head)
         report["derived"].append(f"{name} keeps metarig palm direction")
 
-    finger_specs = {
-        "thumb": ("thumb", "Finger0", "Finger01"),
-        "index": ("f_index", "Finger1", "Finger11"),
-        "middle": ("f_middle", "Finger2", "Finger21"),
-        "ring": ("f_ring", "Finger3", "Finger31"),
-        "pinky": ("f_pinky", "Finger4", "Finger41"),
-    }
-    for label, (rig_prefix, src_first_short, src_second_short) in finger_specs.items():
-        first = f"Bip001 {src_side} {src_first_short}"
-        second = f"Bip001 {src_side} {src_second_short}"
+    for i, rig_prefix in enumerate(FINGER_PREFIXES):
+        first = f"Bip001 {src_side} Finger{i}"
+        second = first + "1"
         if edit_bones.get(f"{rig_prefix}.01{suffix}") is None:
             continue
         align_finger_chain(
@@ -552,9 +556,17 @@ def disable_ik_toe_for_missing_source(source, target):
             report["derived"].append(f"Disabled extra IK toe control for missing source {source_name}")
 
 
-def align_metarig(source, target, ground_meshes=None):
+def align_metarig(source, target, ground_meshes=None, unit_scale=1.0):
     original_points = original_world_bone_points(target)
     ground_z = source_ground_height(source, ground_meshes)
+    if unit_scale != 1.0:
+        # Fit in unscaled armature units around the source origin. Baking a
+        # 0.01 FBX scale into bones alone enlarges local control travel 100x.
+        origin = source.matrix_world.translation
+        ground_z = origin.z + (ground_z - origin.z) / unit_scale
+        matrix = (source.matrix_world.to_3x3() * (1.0 / unit_scale)).to_4x4()
+        matrix.translation = origin
+        source = SimpleNamespace(data=source.data, matrix_world=matrix)
     bpy.ops.object.mode_set(mode="OBJECT")
     bpy.ops.object.select_all(action="DESELECT")
     target.select_set(True)
@@ -570,6 +582,9 @@ def align_metarig(source, target, ground_meshes=None):
     align_side(source, target, edit_bones, original_points, "R", ground_z)
 
     bpy.ops.object.mode_set(mode="OBJECT")
+    if unit_scale != 1.0:
+        target.scale *= unit_scale
+        bpy.context.view_layer.update()
     disable_ik_toe_for_missing_source(source, target)
 
 
@@ -600,8 +615,11 @@ def main(source=None, ground_meshes=None):
     for values in report.values():
         values.clear()
     source = source or resolve_source_armature()
-    target = create_human_metarig(source)
-    align_metarig(source, target, ground_meshes)
+    scale = source.matrix_world.to_scale()
+    uniform = min(scale) > 0 and max(scale) - min(scale) < 1e-5 * max(scale)
+    unit_scale = scale.x if uniform and abs(scale.x - 1.0) > 1e-5 else 1.0
+    target = create_human_metarig(source, unit_scale)
+    align_metarig(source, target, ground_meshes, unit_scale)
     print_report()
     return target
 

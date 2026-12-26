@@ -3,8 +3,12 @@ import re
 
 import bpy
 
-from .ba_compat import configure_alpha_material, set_image_color_space, set_modifier_input
-from .ba_textures import MaterialSetupError
+if __package__:
+    from .ba_compat import configure_alpha_material, set_image_color_space, set_modifier_input
+    from .ba_textures import MaterialSetupError
+else:
+    from ba_compat import configure_alpha_material, set_image_color_space, set_modifier_input
+    from ba_textures import MaterialSetupError
 
 
 NODE_GROUP_BLEND = "ba_node_groups.blend"

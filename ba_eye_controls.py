@@ -6,8 +6,12 @@ import bpy
 from mathutils import Vector
 
 if __package__:
+    from . import ba_head_follow as follow
+    from .ba_control_templates import ControlBuildState, activate, copy_colors, join_template, verify_links
     from .ba_rigify_state import ConversionRecoveryError, constraint_state, copy_value
 else:
+    import ba_head_follow as follow
+    from ba_control_templates import ControlBuildState, activate, copy_colors, join_template, verify_links
     from ba_rigify_state import ConversionRecoveryError, constraint_state, copy_value
 
 
@@ -18,10 +22,7 @@ CTRL_NAMES = {"ALL": "Eye_ctrl_all", "L": "Eye_ctrl.L", "R": "Eye_ctrl.R"}
 LEGACY_NAMES = tuple(MCH_NAMES.values()) + tuple(CTRL_NAMES.values())
 GENERATED_NAMES = LEGACY_NAMES + tuple(INPUT_NAMES.values())
 ROLE_KEY = "_ba_eye_role"
-WIDGET_KEY = "_ba_eye_widget"
 COLLECTION_KEY = "_ba_eye_collection"
-CTRL_OFFSET = 0.40
-CTRL_SPACING = 0.15
 HORIZONTAL_LIMIT = radians(16)
 VERTICAL_LIMIT = radians(9)
 SCALE_CONSTRAINTS = tuple((EYE_NAMES[side], "Eye Control Scale", "COPY_SCALE", CTRL_NAMES[side])
@@ -82,7 +83,7 @@ def validate_eye_bones(armature):
 def validate_new_setup(armature):
     validate_eye_bones(armature)
     bones = armature.data.bones
-    if any(bones.get(name) is not None for name in GENERATED_NAMES):
+    if any(bones.get(name) is not None for name in (*GENERATED_NAMES, follow.EYE_INPUT, follow.PIVOTS[CTRL_NAMES["ALL"]])):
         raise EyeControlError("Eye control names already exist; check the existing setup first")
     left, right = (bones[EYE_NAMES[side]] for side in ("L", "R"))
     if left.parent is None or left.parent != right.parent:
@@ -100,7 +101,7 @@ def validate_hierarchy(armature):
     if missing:
         raise EyeControlError("Incomplete eye controls; missing: " + ", ".join(missing))
     parent = bones[MCH_NAMES["L"]].parent
-    if parent is None or bones[MCH_NAMES["R"]].parent != parent or bones[CTRL_NAMES["ALL"]].parent != parent:
+    if parent is None or bones[MCH_NAMES["R"]].parent != parent or follow.head_target(armature, CTRL_NAMES["ALL"]) != parent:
         raise EyeControlError("Eye mechanism bones and the overall control must share their original parent")
     for side in ("L", "R"):
         if bones[EYE_NAMES[side]].parent != bones[MCH_NAMES[side]] or bones[CTRL_NAMES[side]].parent != bones[CTRL_NAMES["ALL"]]:
@@ -120,12 +121,17 @@ def capture_setup(armature):
     legacy = names == LEGACY_NAMES
     constraints = []
     entries = LEGACY_CONSTRAINTS if legacy else CONSTRAINTS
+    native = follow.rotation_constraint(armature.pose.bones[CTRL_NAMES["ALL"]])
     for owner in names:
         expected = [n for b, n, _, _ in entries if b == owner]
+        if owner == CTRL_NAMES["ALL"] and native:
+            expected.append(follow.CONSTRAINT)
         if list(armature.pose.bones[owner].constraints.keys()) != expected:
             raise EyeControlError("Unexpected eye constraints or order: " + owner)
     for owner, name, kind, target in entries:
         constraint = armature.pose.bones[owner].constraints.get(name)
+        if target == CTRL_NAMES["ALL"] and native:
+            target = follow.EYE_INPUT
         if (constraint is None or constraint.type != kind or
                 (target and (constraint.target != armature or constraint.subtarget != target))):
             raise EyeControlError("Existing eye controls have conflicting or missing constraints: " + name)
@@ -136,6 +142,7 @@ def capture_setup(armature):
             raise EyeControlError("Existing eye controls have missing or incompatible custom shapes")
     return {
         "source": armature,
+        "follow": follow.capture(armature, CTRL_NAMES["ALL"]),
         "legacy": legacy,
         "constraints": constraints,
         "pose": {name: {prop: copy_value(getattr(armature.pose.bones[name], prop))
@@ -144,38 +151,14 @@ def capture_setup(armature):
     }
 
 
-def activate(context, armature, mode="OBJECT"):
-    if context.object and context.object.mode != "OBJECT":
-        bpy.ops.object.mode_set(mode="OBJECT")
-    bpy.ops.object.select_all(action="DESELECT")
-    armature.select_set(True)
-    context.view_layer.objects.active = armature
-    if mode != "OBJECT":
-        bpy.ops.object.mode_set(mode=mode)
-
-
-class EyeBuildState:
+class EyeBuildState(ControlBuildState):
     def __init__(self, context, armature):
-        self.context, self.armature = context, armature
-        self.selected = list(context.selected_objects)
-        self.active = context.view_layer.objects.active
-        self.mode = self.active.mode if self.active else "OBJECT"
+        super().__init__(context, armature)
         self.parents = {name: (armature.data.bones[name].parent.name, armature.data.bones[name].use_connect)
                         for name in EYE_NAMES.values()}
-        self.bones, self.constraints = [], []
+        self.constraints = []
         self.removed_constraints = []
-        self.objects, self.meshes, self.collections, self.bone_collections = [], [], [], []
-
-    def restore_context(self):
-        if self.context.object and self.context.object.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        bpy.ops.object.select_all(action="DESELECT")
-        for obj in self.selected:
-            obj.select_set(True)
-        self.context.view_layer.objects.active = self.active
-        if self.active and self.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode=self.mode)
-        self.context.view_layer.update()
+        self.old_collections = set(armature.data.collections.keys())
 
     def rollback(self):
         activate(self.context, self.armature)
@@ -189,30 +172,22 @@ class EyeBuildState:
             bone.use_connect = False
             bone.parent = self.armature.data.edit_bones.get(parent)
             bone.use_connect = connected
-        for name in reversed(self.bones):
+        for name in reversed(self.new_bones):
             bone = self.armature.data.edit_bones.get(name)
             if bone:
                 self.armature.data.edit_bones.remove(bone)
         bpy.ops.object.mode_set(mode="OBJECT")
         for owner, kind, values in self.removed_constraints:
             restore_constraint(self.armature, self.armature, owner, kind, values)
-        for name in self.bone_collections:
+        for name in set(self.armature.data.collections.keys()) - self.old_collections:
             collection = self.armature.data.collections.get(name)
             if collection and len(collection.bones) == 0:
                 self.armature.data.collections.remove(collection)
-        for obj in self.objects:
-            bpy.data.objects.remove(obj, do_unlink=True)
-        for mesh in self.meshes:
-            if mesh.users == 0:
-                bpy.data.meshes.remove(mesh)
-        for collection in self.collections:
-            if not collection.objects and not collection.children:
-                bpy.data.collections.remove(collection)
 
 
 def new_bone(armature, state, name, head, length, parent):
     bone = armature.data.edit_bones.new(name)
-    state.bones.append(bone.name)
+    state.new_bones.append(bone.name)
     bone.head = head
     bone.tail = head + Vector((0.0, 0.0, max(length, 0.0001)))
     bone.roll = 0.0
@@ -221,33 +196,7 @@ def new_bone(armature, state, name, head, length, parent):
     bone.use_deform = False
 
 
-def ensure_shape(context, state):
-    shape = next((obj for obj in bpy.data.objects if obj.get(WIDGET_KEY) and obj.type == "MESH" and not obj.library), None)
-    if shape:
-        return shape
-    collection = next((col for col in context.scene.collection.children if col.get(WIDGET_KEY)), None)
-    if collection is None:
-        collection = bpy.data.collections.new("BA Eye Widgets")
-        state.collections.append(collection)
-        collection[WIDGET_KEY] = True
-        context.scene.collection.children.link(collection)
-    mesh = bpy.data.meshes.new("WGT-BA-Eye_Mesh")
-    state.meshes.append(mesh)
-    mesh.from_pydata([(-.25, -.25, 0), (.25, -.25, 0), (.25, .25, 0), (-.25, .25, 0)],
-                     [(0, 1), (1, 2), (2, 3), (3, 0)], [])
-    mesh.update()
-    shape = bpy.data.objects.new("WGT-BA-Eye", mesh)
-    state.objects.append(shape)
-    shape[WIDGET_KEY] = True
-    collection.objects.link(shape)
-    shape.hide_viewport = True
-    shape.hide_render = True
-    shape.hide_set(True)
-    shape.display_type = "WIRE"
-    return shape
-
-
-def organize_bones(armature, state=None, inputs_only=False):
+def organize_bones(armature, inputs_only=False):
     for role, title, names in (("controls", "BA Eye Controls", tuple(CTRL_NAMES.values())),
                                ("mechanism", "BA Eye Mechanism", tuple(MCH_NAMES.values()) + tuple(INPUT_NAMES.values()))):
         if inputs_only and role == "controls":
@@ -255,8 +204,6 @@ def organize_bones(armature, state=None, inputs_only=False):
         collection = next((col for col in armature.data.collections if col.get(COLLECTION_KEY) == role), None)
         if collection is None:
             collection = armature.data.collections.new(title)
-            if state:
-                state.bone_collections.append(collection.name)
             collection[COLLECTION_KEY] = role
             collection.is_visible = role == "controls"
         for name in names:
@@ -297,10 +244,10 @@ def _gaze_factor(armature):
     return factor
 
 
-def configure_constraints(armature, state, upgrade=False):
+def _configure_upgrade_inputs(armature, state):
     factor = _gaze_factor(armature)
     for owner, name, kind, target in CONSTRAINTS:
-        if upgrade and kind == "COPY_SCALE":
+        if kind == "COPY_SCALE":
             continue
         constraint = add_constraint(armature, state, owner, name, kind)
         if kind == "LIMIT_ROTATION":
@@ -310,12 +257,9 @@ def configure_constraints(armature, state, upgrade=False):
             constraint.min_x, constraint.max_x = -VERTICAL_LIMIT * factor, VERTICAL_LIMIT * factor
             constraint.min_y, constraint.max_y = -HORIZONTAL_LIMIT * factor, HORIZONTAL_LIMIT * factor
             continue
-        constraint.target, constraint.subtarget = armature, target
-        if kind == "COPY_SCALE":
-            constraint.owner_space = constraint.target_space = "WORLD"
-            # The BA eye bone's X axis runs into the face, not across the iris.
-            constraint.use_x = False
-            continue
+        constraint.target = armature
+        constraint.subtarget = (follow.EYE_INPUT if target == CTRL_NAMES["ALL"]
+                                 and follow.EYE_INPUT in armature.pose.bones else target)
         constraint.owner_space = constraint.target_space = "LOCAL"
         if kind == "COPY_LOCATION":
             # Sum the two local inputs before converting to Euler angles.
@@ -372,8 +316,8 @@ def _upgrade_inputs(context, armature, state, setup):
             stack = armature.pose.bones[owner].constraints
             stack.remove(stack[values["name"]])
             state.removed_constraints.append((owner, kind, values))
-    configure_constraints(armature, state, upgrade=True)
-    organize_bones(armature, state, inputs_only=True)
+    _configure_upgrade_inputs(armature, state)
+    organize_bones(armature, inputs_only=True)
 
 
 def _repair_eye_scale(context, armature):
@@ -392,6 +336,11 @@ def _repair_eye_scale(context, armature):
 
 def generate_eye_controls(context, armature):
     validate_editable(context, armature)
+    changed = _generate_eye_controls(context, armature)
+    return follow.ensure(context, armature, CTRL_NAMES["ALL"]) or changed
+
+
+def _generate_eye_controls(context, armature):
     setup = capture_setup(armature)
     if setup and not setup["legacy"]:
         return _repair_eye_scale(context, armature)
@@ -411,52 +360,73 @@ def generate_eye_controls(context, armature):
         if setup:
             _repair_eye_scale(context, armature)
     except Exception as exc:
-        errors = []
-        for recover in (state.rollback, state.restore_context):
-            try:
-                recover()
-            except Exception as recovery_exc:
-                errors.append(str(recovery_exc))
+        errors = state.recover()
         if errors:
             raise EyeControlRecoveryError("Eye setup recovery incomplete: " + "; ".join(errors)) from exc
         raise EyeControlError(f"Eye setup failed: {exc}; original data restored") from exc
     return True
 
 
-def _build_controls(context, armature, state):
+def _fit_eye_template(context, armature, rig):
     bones = armature.data.bones
-    parent = bones[EYE_NAMES["L"]].parent.name
-    heads = {side: bones[EYE_NAMES[side]].head_local.copy() for side in ("L", "R")}
-    lengths = {side: max(bones[EYE_NAMES[side]].length, .0001) for side in ("L", "R")}
-    del bones
-    midpoint = (heads["L"] + heads["R"]) * .5
-    eye_axis = (heads["R"] - heads["L"]).normalized()
-    offset = Vector((0.0, -CTRL_OFFSET, 0.0))
-    activate(context, armature, "EDIT")
-    for side in ("L", "R"):
-        new_bone(armature, state, MCH_NAMES[side], heads[side], lengths[side], parent)
-        new_bone(armature, state, INPUT_NAMES[side], heads[side], lengths[side], parent)
-        eye = armature.data.edit_bones[EYE_NAMES[side]]
-        eye.use_connect = False
-        eye.parent = armature.data.edit_bones[MCH_NAMES[side]]
-    new_bone(armature, state, CTRL_NAMES["ALL"], midpoint + offset, max(lengths.values()), parent)
+    heads = {side: bones[name].head_local.copy() for side, name in EYE_NAMES.items()}
+    lengths = {side: max(bones[name].length, .0001) for side, name in EYE_NAMES.items()}
+    delta = (heads["L"] + heads["R"]) * .5 - Vector(rig["eye_anchor"])
+    axis = (heads["R"] - heads["L"]).normalized()
+    factor = _gaze_factor(armature) / rig["gaze_factor"]
+    for name in MCH_NAMES.values():
+        stack = rig.pose.bones[name].constraints
+        for c, props in ((stack["Eye Rotation Limits"], ("min_x", "max_x", "min_y", "max_y")),
+                         (stack["Eye Direction"], ("to_min_x_rot", "to_max_x_rot", "to_min_y_rot", "to_max_y_rot"))):
+            for prop in props:
+                setattr(c, prop, getattr(c, prop) * factor)
+
+    # Transfer the scale constraints, never the template's dummy deform bones.
+    links = {}
+    for name, label, kind, target in SCALE_CONSTRAINTS:
+        constraint = rig.pose.bones[name].constraints[label]
+        if constraint.type != kind or constraint.target != rig or constraint.subtarget != target:
+            raise EyeControlError("Invalid eye scale constraint in template: " + name)
+        values = constraint_state(constraint)[1]
+        values["target"] = armature
+        links[name] = values
+    activate(context, rig, "EDIT")
+    edit = rig.data.edit_bones
+    for name in EYE_NAMES.values():
+        edit.remove(edit[name])
+    for name in CTRL_NAMES.values():
+        edit[name].translate(delta)
+    master = edit[CTRL_NAMES["ALL"]]
+    master.length = max(lengths.values())
     for side, sign in (("L", -1), ("R", 1)):
-        new_bone(armature, state, CTRL_NAMES[side], midpoint + offset + eye_axis * (sign * CTRL_SPACING * .5),
-                 lengths[side] * .5, CTRL_NAMES["ALL"])
+        control = edit[CTRL_NAMES[side]]
+        spacing = (control.head - master.head).length
+        control.translate(master.head + axis * (sign * spacing) - control.head)
+        control.length = lengths[side] * .5
+        for name in (MCH_NAMES[side], INPUT_NAMES[side]):
+            bone = edit[name]
+            bone.translate(heads[side] - bone.head)
+            bone.length = lengths[side]
+    return links
+
+
+def _build_controls(context, armature, state):
+    links = join_template(state, "BA_Eye_Controls", GENERATED_NAMES, CTRL_NAMES.values(),
+                          len(CONSTRAINTS), _fit_eye_template, EYE_NAMES.values())
+    activate(context, armature, "EDIT")
+    edit = armature.data.edit_bones
+    edit[CTRL_NAMES["ALL"]].parent = edit[EYE_NAMES["L"]].parent
+    for side, name in EYE_NAMES.items():
+        eye = edit[name]
+        mechanism = edit[MCH_NAMES[side]]
+        mechanism.parent = edit[INPUT_NAMES[side]].parent = eye.parent
+        eye.use_connect = False
+        eye.parent = mechanism
     bpy.ops.object.mode_set(mode="OBJECT")
-    shape = ensure_shape(context, state)
-    configure_constraints(armature, state)
-    for name in GENERATED_NAMES:
-        armature.pose.bones[name].rotation_mode = "XYZ"
-    for role, name in CTRL_NAMES.items():
-        bone = armature.pose.bones[name]
-        bone.custom_shape = shape
-        bone.use_custom_shape_bone_size = True
-        bone.custom_shape_wire_width = 1.0
-        bone.custom_shape_scale_xyz = (3.0, 1.0, 1.0) if role == "ALL" else (1.0, 1.0, 1.0)
-        bone.lock_location = (False, False, True)
-        bone.lock_rotation = (True, True, True)
-    organize_bones(armature, state)
+    for owner, values in links.items():
+        state.constraints.append((owner, values["name"]))
+        restore_constraint(armature, armature, owner, "COPY_SCALE", values)
+    verify_links(context, armature, GENERATED_NAMES)
 
 
 def restore_constraint(armature, source, owner, kind, values):
@@ -476,6 +446,8 @@ def restore_migrated_controls(context, armature, setup):
     for owner, kind, values in setup["constraints"]:
         restore_constraint(armature, setup["source"], owner, kind, values)
     organize_bones(armature)
+    copy_colors(setup["source"], armature, GENERATED_NAMES)
+    follow.ensure(context, armature, CTRL_NAMES["ALL"], setup["follow"])
     context.view_layer.update()
     if not setup["legacy"] or _can_upgrade(setup["source"], setup):
         generate_eye_controls(context, armature)

@@ -1,10 +1,90 @@
 """Restore only data touched by a Rigify conversion when a Python step fails."""
 
+from math import pi
+
 import bpy
+from mathutils import Matrix, Vector
 
 
 class ConversionRecoveryError(RuntimeError):
     """Conversion left changes behind that must remain undoable."""
+
+
+def _closer_to_bind_pose(obj, bones, relative):
+    """Check the dominant deform weight against the two possible FBX bind frames."""
+    anchors = {g.index: bones[g.name].head_local for g in obj.vertex_groups
+               if g.name.startswith("Bip001 ") and g.name in bones}
+    used = set()
+    current = aligned = 0.0
+    count = 0
+    for vertex in obj.data.vertices:
+        for g in vertex.groups:
+            if g.weight > 0.5 and g.group in anchors:
+                anchor = anchors[g.group]
+                used.add(g.group)
+                current += (relative @ vertex.co - anchor).length
+                aligned += (vertex.co - anchor).length
+                count += 1
+                break
+    return count >= 32 and len(used) >= 2 and aligned * 3 < current
+
+
+def mismatched_fbx_meshes(rig, meshes):
+    """Identify a duplicated -90 degree X correction, not a normally rotated FBX."""
+    bones = rig.data.bones
+    lids = ("Bip001 eye_L", "Bip001 eye_R")
+    if not all(name in bones for name in lids):
+        return []
+    span = (bones[lids[0]].head_local - bones[lids[1]].head_local).length
+    if span < 1e-5:
+        return []
+    inverse = rig.matrix_world.inverted_safe()
+    quarter_turn = Matrix.Rotation(-pi / 2, 4, 'X')
+    candidates = []
+    confirmed = False
+    for obj in meshes:
+        if (obj.type != 'MESH' or obj.parent != rig or obj.parent_type != 'OBJECT'
+                or obj.find_armature() != rig or obj.constraints or obj.animation_data
+                or not obj.is_editable or obj.library or obj.data.library):
+            continue
+        relative = inverse @ obj.matrix_world
+        if any(abs(x - y) > 1e-4 for a, b in zip(relative, quarter_turn) for x, y in zip(a, b)):
+            continue
+        if obj.children or not _closer_to_bind_pose(obj, bones, relative):
+            continue
+        candidates.append(obj)
+        if not all(name in obj.vertex_groups for name in lids):
+            continue
+        # Both lids must be near their own bones only in the unrotated frame.
+        for name in lids:
+            index = obj.vertex_groups[name].index
+            points = [v.co for v in obj.data.vertices if any(g.group == index and g.weight > 0.5 for g in v.groups)]
+            if not points:
+                break
+            center = sum(points, Vector()) / len(points)
+            anchor = bones[name].head_local
+            if (center - anchor).length > span * 0.2 or (relative @ center - anchor).length < span * 2:
+                break
+        else:
+            confirmed = True
+    return candidates if confirmed else []
+
+
+def align_fbx_meshes(context, rig, meshes):
+    affected = mismatched_fbx_meshes(rig, meshes)
+    if not affected:
+        return None
+    original = {obj: obj.matrix_world.copy() for obj in affected}
+    try:
+        for obj in affected:
+            obj.matrix_world = rig.matrix_world
+        context.view_layer.update()
+    except Exception as exc:
+        for obj, matrix in original.items():
+            obj.matrix_world = matrix
+        context.view_layer.update()
+        raise ConversionRecoveryError(f"Could not align FBX meshes: {exc}") from exc
+    return "Corrected FBX bind axes: " + ", ".join(obj.name for obj in affected)
 
 
 def copy_value(value):

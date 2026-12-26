@@ -6,7 +6,8 @@ if __package__:
     from . import migrate_body_to_rig_auto as migrate_script
     from . import ba_eye_controls
     from . import ba_face_controls
-    from .ba_rigify_state import ConversionState, ConversionRecoveryError
+    from . import ba_mouth
+    from .ba_rigify_state import ConversionState, ConversionRecoveryError, align_fbx_meshes
 else:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -14,7 +15,8 @@ else:
     import migrate_body_to_rig_auto as migrate_script
     import ba_eye_controls
     import ba_face_controls
-    from ba_rigify_state import ConversionState, ConversionRecoveryError
+    import ba_mouth
+    from ba_rigify_state import ConversionState, ConversionRecoveryError, align_fbx_meshes
 
 # One-click pipeline:
 # 1. Select one source/original armature and one or more meshes.
@@ -34,13 +36,13 @@ def is_ignored_rig(obj):
     if obj is None or obj.type != "ARMATURE":
         return False
     lowered = obj.name.lower()
-    return any(token in lowered for token in IGNORED_RIG_NAME_TOKENS)
+    return ba_mouth.is_board(obj) or any(token in lowered for token in IGNORED_RIG_NAME_TOKENS)
 
 
 def require_selection():
     selected = list(bpy.context.selected_objects)
     armatures = [obj for obj in selected if obj.type == "ARMATURE" and not is_ignored_rig(obj)]
-    meshes = [obj for obj in selected if obj.type == "MESH"]
+    meshes = [obj for obj in selected if obj.type == "MESH" and not ba_mouth.is_card(obj)]
     if len(armatures) != 1 or len(meshes) < 1:
         raise RuntimeError(
             "Select exactly one source armature and at least one mesh before running. "
@@ -110,10 +112,14 @@ def preflight(source, meshes):
         if source.data.bones.get(name) is None:
             raise RuntimeError(f'Source rig is missing required bone: {name}')
     for side in ('L', 'R'):
-        for name in ('Clavicle', 'UpperArm', 'Forearm', 'Hand', 'Thigh', 'Calf', 'Foot', 'Finger0', 'Finger01', 'Finger1', 'Finger11', 'Finger2', 'Finger21'):
+        for name in ('Clavicle', 'UpperArm', 'Forearm', 'Hand', 'Thigh', 'Calf', 'Foot'):
             bone = f'Bip001 {side} {name}'
             if source.data.bones.get(bone) is None:
                 raise RuntimeError(f'Source rig is missing required bone: {bone}')
+        for index in range(len(create_script.FINGER_PREFIXES)):
+            root = f'Bip001 {side} Finger{index}'
+            if root + '1' in source.data.bones and root not in source.data.bones:
+                raise RuntimeError(f'Source finger segment has no root: {root}')
     if source.library or source.data.library or any(m.library or m.data.library for m in meshes):
         raise RuntimeError('Rigify conversion requires editable local objects and mesh data')
     if bpy.data.objects.get(source.name + GENERATED_RIG_SUFFIX):
@@ -135,20 +141,39 @@ def preflight(source, meshes):
         raise RuntimeError('Enable the Rigify add-on before converting') from exc
 
 
-def main(include_eye_controls=True, warnings=None, *, include_face_controls=False):
+def warn_mouth(warnings, exc):
+    message = f"Mouth controls skipped: {exc}"
+    if warnings is not None:
+        warnings.append(message)
+    print(message)
+
+
+def main(include_eye_controls=True, warnings=None, *, include_face_controls=False, include_mouth_controls=False):
     source, meshes = require_selection()
     bpy.context.view_layer.update()
     preflight(source, meshes)
     eye_setup = ba_eye_controls.capture_setup(source)
     face_setup = ba_face_controls.capture_setup(source)
+    mouth_patch = None
+    board = ba_mouth.existing_board(source)
+    try:
+        if include_mouth_controls and not board:
+            mouth_patch = ba_mouth.find_patch(source, meshes)
+    except ba_mouth.MouthError as exc:
+        warn_mouth(warnings, exc)
     body_meshes = migrate_script.find_body_meshes_for_source(source, meshes)
     state = ConversionState(bpy.context, source, meshes, body_meshes)
     try:
         state.begin()
+        alignment = align_fbx_meshes(bpy.context, source, body_meshes)
+        if alignment and warnings is not None:
+            warnings.append(alignment)
         result = run_pipeline(
             source, meshes, body_meshes, include_eye_controls, eye_setup, warnings, face_setup,
             include_face_controls=include_face_controls,
         )
+        if board and not ba_mouth.is_board(board):
+            ba_mouth.restore_migrated(bpy.context, source, result, board, meshes)
     except Exception as exc:
         try:
             errors = state.rollback()
@@ -161,6 +186,14 @@ def main(include_eye_controls=True, warnings=None, *, include_face_controls=Fals
         state.release_new_data()
     except Exception as exc:
         raise ConversionRecoveryError(f'Rigify conversion completed but cleanup failed: {exc}') from exc
+    # Optional imports have their own rollback after the conversion is committed.
+    try:
+        if board and ba_mouth.is_board(board):
+            ba_mouth.upgrade_board(bpy.context, board, meshes)
+        elif mouth_patch:
+            ba_mouth.install_patch(bpy.context, result, mouth_patch)
+    except ba_mouth.MouthError as exc:
+        warn_mouth(warnings, exc)
     return result
 
 
@@ -176,6 +209,7 @@ def run_pipeline(source, meshes, ground_meshes=None, include_eye_controls=True, 
     generated_rig = generate_rigify_rig(metarig, source)
     print(f"Generated Rigify rig: {generated_rig.name}")
 
+    ba_mouth.migrate_boards(source, generated_rig)
     migrate_meshes(source, generated_rig, meshes)
     if eye_setup is not None:
         ba_eye_controls.restore_migrated_controls(bpy.context, generated_rig, eye_setup)

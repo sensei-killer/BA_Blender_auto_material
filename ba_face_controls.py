@@ -7,8 +7,12 @@ import bpy
 from mathutils import Matrix, Vector
 
 if __package__:
+    from . import ba_head_follow as follow
+    from .ba_control_templates import ControlBuildState, activate, copy_colors, join_template, verify_links, widget_collection
     from .ba_rigify_state import ConversionRecoveryError, constraint_state, copy_value
 else:
+    import ba_head_follow as follow
+    from ba_control_templates import ControlBuildState, activate, copy_colors, join_template, verify_links, widget_collection
     from ba_rigify_state import ConversionRecoveryError, constraint_state, copy_value
 
 
@@ -24,10 +28,13 @@ for _side in ("L", "R"):
         FACE_TARGETS[f"Bip001 bone_eye_D_{_side}_{_index}"] = f"Face_ctrl_lower.{_side}.{_index}"
 
 CONTROL_TARGETS = {control: target for target, control in FACE_TARGETS.items()}
+LID_SEGMENTS = {name for name in FACE_TARGETS if name.endswith(("_1", "_2", "_01", "_02"))}
+POSE_TOLERANCE = 5e-5
 MCH_NAMES = {target: control.replace("Face_ctrl_", "Face_mch_", 1)
              for target, control in FACE_TARGETS.items()}
 GENERATED_NAMES = tuple(CONTROL_TARGETS)
 BOARD_BONE_NAME = "Face_ctrl_board"
+MOUTH_BOARD_DROP = 1.7
 BROW_MASTERS = {side: "Face_ctrl_brow_all." + side for side in ("L", "R")}
 BROW_PARENT = {f"Face_ctrl_brow.{side}.{i}": master
                for side, master in BROW_MASTERS.items() for i in (1, 2)}
@@ -135,10 +142,23 @@ def validate_editable(context, armature):
         raise FaceControlError("The face-control armature must be visible in the active view layer")
 
 
+def _targets(armature):
+    return {name: control for name, control in FACE_TARGETS.items() if name in armature.data.bones}
+
+
+def _unused_handles(armature):
+    return {handle for name in LID_SEGMENTS if name not in armature.data.bones
+            for handle in (FACE_TARGETS[name], MCH_NAMES[name])}
+
+
 def validate_targets(armature):
-    missing = [name for name in FACE_TARGETS if armature.data.bones.get(name) is None]
+    bones = armature.data.bones
+    missing = [name for name in FACE_TARGETS if name not in LID_SEGMENTS and name not in bones]
     if missing:
         raise FaceControlError("Missing eyebrow/eyelid bones: " + ", ".join(missing))
+    orphaned = sorted(name for name in _unused_handles(armature) if name in bones)
+    if orphaned:
+        raise FaceControlError("Face handles without target bones: " + ", ".join(orphaned))
     parent = _original_parent(armature, "Bip001 eye_L")
     if parent is None or _original_parent(armature, "Bip001 eye_R") != parent:
         raise FaceControlError("Left and right eyelids must share their original head parent")
@@ -149,10 +169,11 @@ def _bone_spec(bone):
             "frame": bone.matrix_local.to_quaternion().to_matrix()}
 
 
-def panel_layout(armature):
-    """Keep edited control placement; complete a missing side in board-local space."""
-    validate_targets(armature)
+def face_frame(armature):
+    """Rest-space landmarks shared by the two facial boards."""
     bones = armature.data.bones
+    if "Bip001 eye_L" not in bones or "Bip001 eye_R" not in bones:
+        raise FaceControlError("Missing left or right eye landmark")
     left, right = bones["Bip001 eye_L"], bones["Bip001 eye_R"]
     midpoint = (left.head_local + right.head_local) * 0.5
     span = (left.head_local - right.head_local).length
@@ -160,25 +181,54 @@ def panel_layout(armature):
         raise FaceControlError("Left and right eye bones must have distinct positions")
     horizontal = (left.head_local - right.head_local).normalized()
     vertical = Vector((0.0, 0.0, 1.0))
+    # Imported FBX armatures can retain Y-up until transforms are applied.
+    head = bones.get("Bip001 Head") or bones.get("DEF-spine.006")
+    pelvis = bones.get("Bip001 Pelvis") or bones.get("DEF-spine")
+    if head and pelvis:
+        up = head.head_local - pelvis.head_local
+        if abs(up.y) > abs(up.z):
+            vertical = Vector((0.0, 1.0 if up.y > 0 else -1.0, 0.0))
     vertical = vertical - horizontal * vertical.dot(horizontal)
     if vertical.length < 1e-5:
         raise FaceControlError("Could not determine the face-control board's vertical axis")
     vertical.normalize()
     frame = Matrix((horizontal, vertical, horizontal.cross(vertical))).transposed()
+    return span, midpoint, frame
+
+
+def board_frame(armature):
+    span, midpoint, frame = face_frame(armature)
+    bones = armature.data.bones
     existing_board = bones.get(BOARD_BONE_NAME)
+    mouth = bones.get("mouth_main")
     eye_control = bones.get("Eye_ctrl_all")
+    if eye_control and eye_control.matrix_local.col[1].to_3d().dot(frame.col[1]) < 0.9:
+        eye_control = None
     if eye_control:
         frame = eye_control.matrix_local.to_quaternion().to_matrix()
     if existing_board and existing_board.matrix_local.col[1].to_3d().dot(frame.col[1]) > 0.99:
         frame = existing_board.matrix_local.to_quaternion().to_matrix()
-    normal = frame.col[2]
-    if existing_board:
         center = existing_board.head_local.copy()
+    elif mouth and mouth.parent and mouth.parent.name == follow.PIVOTS["mouth_main"]:
+        # Adding the eye rig later can change the default depth. Keep both boards coplanar.
+        frame = mouth.matrix_local.to_quaternion().to_matrix()
+        center = mouth.head_local + frame.col[1] * (span * MOUTH_BOARD_DROP)
     else:
+        normal = frame.col[2]
         depth = (eye_control.head_local - midpoint).dot(normal) if eye_control else span * 2.2
+        if depth > span * 8:
+            depth = span * 2.2
         center = midpoint + frame @ Vector((span * 1.94, span * 0.035, depth))
+    return span, center, frame
+
+
+def panel_layout(armature):
+    """Keep edited control placement; complete a missing side in board-local space."""
+    validate_targets(armature)
+    span, center, frame = board_frame(armature)
+    bones = armature.data.bones
     specs = {}
-    for target, control in FACE_TARGETS.items():
+    for target, control in _targets(armature).items():
         side = 1.0 if ".L" in control else -1.0
         role = _role_for_control(control)
         row = {"brow": 0.385, "upper": -0.035, "lower": -0.385}[role]
@@ -199,7 +249,7 @@ def panel_layout(armature):
             if spec["normalized"]:
                 spec["frame"] = frame.copy()
             specs[control] = spec
-    for control in GENERATED_NAMES:
+    for control in specs:
         if bones.get(control):
             continue
         other = control.replace(".L", ".R", 1) if ".L" in control else control.replace(".R", ".L", 1)
@@ -243,8 +293,9 @@ def _validate_upgrade(armature):
         anim = armature.animation_data
         if anim and (anim.action or anim.nla_tracks or anim.drivers):
             raise FaceControlError("Upgrade face controls before adding armature animation or drivers")
-    for target in FACE_TARGETS:
-        if _matrix_error(armature.pose.bones[target].matrix_basis, Matrix.Identity(4)) > 1e-5:
+    # Some FBX lid rotations retain small round-off errors. Never reset the source pose.
+    for target in _targets(armature):
+        if _matrix_error(armature.pose.bones[target].matrix_basis, Matrix.Identity(4)) > POSE_TOLERANCE:
             raise FaceControlError("Reset eyebrow/eyelid poses before adding mechanism bones: " + target)
         named = armature.pose.bones[target].constraints.get(CONSTRAINT_NAME)
         if named and named not in _legacy_constraints(armature, target):
@@ -253,18 +304,20 @@ def _validate_upgrade(armature):
 
 def validate_hierarchy(armature):
     validate_targets(armature)
-    missing = [name for name in SETUP_BONES if name not in OPTIONAL_MASTERS
+    unused = _unused_handles(armature)
+    missing = [name for name in SETUP_BONES if name not in OPTIONAL_MASTERS and name not in unused
                and armature.data.bones.get(name) is None]
     if missing:
         raise FaceControlError("Incomplete face controls; regenerate the board before Rigify conversion. Missing: " + ", ".join(missing))
     bones = armature.data.bones
     board = bones[BOARD_BONE_NAME]
-    if board.parent is None or board.parent.name != _original_parent(armature, "Bip001 eye_L"):
+    head = follow.head_target(armature, BOARD_BONE_NAME)
+    if head is None or head.name != _original_parent(armature, "Bip001 eye_L"):
         raise FaceControlError("The face-control board must follow the head")
     for name in OPTIONAL_MASTERS:
         if bones.get(name) and bones[name].parent != board:
             raise FaceControlError("Face master must be parented to the board: " + name)
-    for target, control in FACE_TARGETS.items():
+    for target, control in _targets(armature).items():
         if bones[target].parent != bones[MCH_NAMES[target]]:
             raise FaceControlError("Original face bone must be parented to its mechanism: " + target)
         actual_parent = bones[control].parent
@@ -311,6 +364,8 @@ def _missing_eyelid_links(armature):
         )
         for owner, row, output, travel, delta in rules:
             mechanism, control = "Face_mch_" + owner, "Face_ctrl_" + row
+            if mechanism not in armature.pose.bones:
+                continue
             stack = armature.pose.bones[mechanism].constraints
             # Keep existing mappings, including renamed, muted and hand-tuned ones.
             if not any(c.type == "TRANSFORM" and c.subtarget == control and c.map_to == output
@@ -335,12 +390,15 @@ def capture_setup(armature):
         master = PAIR_TARGETS.get(name)
         if master and (not bones.get(name) or not armature.pose.bones[name].constraints):
             missing_pair_links.append((name, master))
-        if name in OPTIONAL_MASTERS and not bones.get(name):
+        if not bones.get(name):
             continue
         pose = armature.pose.bones[name]
         if pose.custom_shape is None:
             raise FaceControlError("Missing shape on face control: " + name)
-        if name in BLINK_LINKS:
+        if name == BOARD_BONE_NAME:
+            if any(c.name != follow.CONSTRAINT for c in pose.constraints):
+                raise FaceControlError("Unexpected constraints on face control: " + name)
+        elif name in BLINK_LINKS:
             for c in pose.constraints:
                 if not _matches_blink(c, armature, name):
                     raise FaceControlError("Unexpected blink constraint: " + name + " / " + c.name)
@@ -358,7 +416,8 @@ def capture_setup(armature):
                 raise FaceControlError("Conflicting brow master: " + name)
         elif role != ("board" if name == BOARD_BONE_NAME else name):
             raise FaceControlError("Conflicting face control: " + name)
-    for target, control in FACE_TARGETS.items():
+    targets = _targets(armature)
+    for target, control in targets.items():
         mechanism = MCH_NAMES[target]
         stack = armature.pose.bones[mechanism].constraints
         primary = stack.get(CONSTRAINT_NAME)
@@ -379,8 +438,9 @@ def capture_setup(armature):
                                          and c.subtarget in drivers and c.owner_space == c.target_space == "LOCAL"):
                     raise FaceControlError("Unexpected eyelid constraint: " + mechanism + " / " + c.name)
         constraints.extend((mechanism, c.type, constraint_state(c)[1]) for c in stack)
-    names = tuple(n for n in SETUP_BONES if bones.get(n)) + tuple(FACE_TARGETS)
+    names = tuple(n for n in SETUP_BONES if bones.get(n)) + tuple(targets)
     return {"source": armature, "constraints": constraints,
+            "follow": follow.capture(armature, BOARD_BONE_NAME),
             "missing_masters": missing_masters, "missing_links": missing_links,
             "missing_pairs": missing_pairs, "missing_pair_links": missing_pair_links,
             "missing_blink": missing_blink, "missing_blink_links": missing_blink_links,
@@ -390,32 +450,16 @@ def capture_setup(armature):
                              for prop in BONE_PROPERTIES} for name in names}}
 
 
-def activate(context, armature, mode="OBJECT"):
-    if context.object and context.object.mode != "OBJECT":
-        bpy.ops.object.mode_set(mode="OBJECT")
-    bpy.ops.object.select_all(action="DESELECT")
-    armature.select_set(True)
-    context.view_layer.objects.active = armature
-    if mode != "OBJECT":
-        bpy.ops.object.mode_set(mode=mode)
-
-
-class FaceBuildState:
+class FaceBuildState(ControlBuildState):
     def __init__(self, context, armature):
-        self.context, self.armature = context, armature
-        self.selected = list(context.selected_objects)
-        self.active = context.view_layer.objects.active
-        self.mode = self.active.mode if self.active else "OBJECT"
-        self.selected_bones = [p.name for p in armature.pose.bones
-                               if getattr(p, "select", getattr(p.bone, "select", False))]
-        self.active_bone = armature.data.bones.active.name if armature.data.bones.active else None
-        self.new_bones, self.new_constraints, self.removed_constraints = [], [], []
-        self.objects, self.meshes, self.collections = [], [], []
+        super().__init__(context, armature)
+        self.new_constraints, self.removed_constraints = [], []
+        self.objects, self.meshes = [], []
         self.old_bones = {}
         self.old_pose = {}
         self.old_collections = {c.name: (c.is_visible, COLLECTION_KEY in c, c.get(COLLECTION_KEY))
                                 for c in armature.data.collections}
-        self.target_matrices = {name: armature.pose.bones[name].matrix.copy() for name in FACE_TARGETS}
+        self.target_matrices = {name: armature.pose.bones[name].matrix.copy() for name in _targets(armature)}
         for name in SETUP_BONES + tuple(FACE_TARGETS):
             bone = armature.data.bones.get(name)
             if bone is None:
@@ -433,20 +477,6 @@ class FaceBuildState:
             self.old_pose[name] = _pose_state(pose)
             self.old_bones[name]["pose_color"] = (pose.color.palette, tuple(pose.color.custom.normal),
                                                    tuple(pose.color.custom.select), tuple(pose.color.custom.active))
-
-    def restore_context(self):
-        activate(self.context, self.armature)
-        for p in self.armature.pose.bones:
-            selection = p if hasattr(p, "select") else p.bone
-            selection.select = p.name in self.selected_bones
-        self.armature.data.bones.active = self.armature.data.bones.get(self.active_bone) if self.active_bone else None
-        bpy.ops.object.select_all(action="DESELECT")
-        for obj in self.selected:
-            obj.select_set(True)
-        self.context.view_layer.objects.active = self.active
-        if self.active and self.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode=self.mode)
-        self.context.view_layer.update()
 
     def rollback(self):
         activate(self.context, self.armature)
@@ -507,9 +537,6 @@ class FaceBuildState:
         for mesh in self.meshes:
             if mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
-        for collection in self.collections:
-            if not collection.objects and not collection.children:
-                bpy.data.collections.remove(collection)
 
 
 def _button_geometry(role):
@@ -567,17 +594,12 @@ def _is_default_grid(shape):
 def ensure_widget(context, state, role, bounds=None):
     signature = json.dumps([round(value, 7) for value in bounds]) if bounds else "button"
     version = BOARD_WIDGET_VERSION if role == "board" else WIDGET_VERSION
-    shape = next((o for o in bpy.data.objects if o.type == "MESH" and not o.library
+    shape = next((o for o in context.scene.objects if o.type == "MESH" and not o.library
                   and o.get(WIDGET_KEY) == version and o.get(WIDGET_ROLE_KEY) == role
                   and o.get("_ba_face_widget_layout") == signature), None)
     if shape:
         return shape
-    collection = next((c for c in context.scene.collection.children if c.get(WIDGET_KEY)), None)
-    if collection is None:
-        collection = bpy.data.collections.new("BA Face Widgets")
-        state.collections.append(collection)
-        collection[WIDGET_KEY] = WIDGET_VERSION
-        context.scene.collection.children.link(collection)
+    collection = widget_collection(context, state)
     lines = _board_geometry(bounds) if role == "board" else _button_geometry(role)
     vertices, edges = [], []
     for line in lines:
@@ -643,7 +665,7 @@ def _create_bone(armature, state, name, spec, parent):
 
 def _configure_controls(context, armature, state, layout):
     frames = layout["specs"]
-    for name in (BOARD_BONE_NAME,) + GENERATED_NAMES:
+    for name in (BOARD_BONE_NAME, *frames):
         pose = armature.pose.bones[name]
         board = name == BOARD_BONE_NAME
         role = "board" if board else _role_for_control(name)
@@ -685,13 +707,25 @@ def _add_copy(armature, state, mechanism, control, name):
         stack.move(len(stack) - 1, 0)
 
 
+def _lid_width(bones):
+    widths = [(bones[f"Bip001 eye_{s}_1"].head_local - bones[f"Bip001 eye_{s}_2"].head_local).length
+              for s in ("L", "R") if f"Bip001 eye_{s}_1" in bones and f"Bip001 eye_{s}_2" in bones]
+    if widths and min(widths) > 1e-5:
+        return sum(widths) / len(widths)
+    # Without corner landmarks, estimate width in the armature's own units.
+    return (bones["Bip001 eye_L"].head_local - bones["Bip001 eye_R"].head_local).length * 0.4
+
+
+def _lid_gap(bones, vertical, travel):
+    gaps = [vertical.dot(bones["Bip001 eye_" + side].head_local - bones["Bip001 bone_eye_D_" + side].head_local)
+            for side in ("L", "R")]
+    return sum(gaps) * .5 if min(gaps) > 1e-5 else travel
+
+
 def _complete_eyelids(armature, state, missing):
     if not missing:
         return
-    bones = armature.data.bones
-    widths = [(bones[f"Bip001 eye_{s}_1"].head_local - bones[f"Bip001 eye_{s}_2"].head_local).length
-              for s in ("L", "R")]
-    scale = sum(widths) / (2 * REFERENCE_LID_WIDTH) if min(widths) > 1e-5 else 1.0
+    scale = _lid_width(armature.data.bones) / REFERENCE_LID_WIDTH
     for mechanism, control, output, travel, delta in missing:
         stack = armature.pose.bones[mechanism].constraints
         c = stack.new("TRANSFORM")
@@ -774,7 +808,8 @@ def _configure_pair_widget(context, armature, state, pose, half_width, span):
         return
 
     # Keep the default lid handles apart at full closure without moving bone pivots.
-    handles = [armature.pose.bones[n] for n in GENERATED_NAMES if _role_for_control(n) == role]
+    handles = [armature.pose.bones[n] for n in GENERATED_NAMES
+               if n in armature.pose.bones and _role_for_control(n) == role]
     if all(p.custom_shape.get(WIDGET_ROLE_KEY) == role and p.custom_shape.get(WIDGET_KEY) == WIDGET_VERSION
            and not p.custom_shape_translation.length for p in handles):
         offset = span * (0.11 if role == "upper" else -0.06)
@@ -790,7 +825,7 @@ def _complete_pairs(context, armature, state, setup):
         span = (bones["Bip001 eye_L"].head_local - bones["Bip001 eye_R"].head_local).length
         frame = board.matrix_local.to_quaternion().to_matrix()
         half_width = max(abs((bones[n].head_local - board.head_local).dot(frame.col[0]))
-                         for n in GENERATED_NAMES) + span * 0.085
+                         for n in GENERATED_NAMES if n in bones) + span * 0.085
         activate(context, armature, "EDIT")
         for master in missing:
             if master in BLINK_BONES:
@@ -839,11 +874,9 @@ def _complete_blink(armature, state, missing):
         return
     bones = armature.data.bones
     vertical = bones[BOARD_BONE_NAME].matrix_local.col[1].to_3d()
-    gaps = [vertical.dot(bones["Bip001 eye_" + side].head_local - bones["Bip001 bone_eye_D_" + side].head_local)
-            for side in ("L", "R")]
     slider = armature.pose.bones[BLINK_CONTROL]
     travel = (bones["Bip001 eye_L"].head_local - bones["Bip001 eye_R"].head_local).length * BLINK_TRAVEL
-    gap = sum(gaps) * 0.5 if min(gaps) > 1e-5 else travel
+    gap = _lid_gap(bones, vertical, travel)
     for owner, name in missing:
         stack = armature.pose.bones[owner].constraints
         c = stack.new("LIMIT_LOCATION" if name == BLINK_LIMIT else "TRANSFORM")
@@ -873,10 +906,76 @@ def _complete_blink(armature, state, missing):
             }[owner]
 
 
+def _fit_face_template(context, armature, rig):
+    validate_targets(armature)
+    span, center, frame = board_frame(armature)
+    bones = armature.data.bones
+    scale = span / rig["reference_span"]
+    gap_scale = _lid_gap(bones, frame.col[1], span * BLINK_TRAVEL) / rig["reference_gap"]
+    width_scale = _lid_width(bones) / rig["reference_width"]
+    # Board travel follows eye spacing. The lids close over the actual gap;
+    # corner mappings follow eye width, without scaling their rotation angles.
+    for pose in rig.pose.bones:
+        if pose.custom_shape:
+            pose.custom_shape_scale_xyz.x *= scale
+            pose.custom_shape_scale_xyz.y *= scale
+            pose.custom_shape_translation *= scale
+        for c in pose.constraints:
+            if c.type == "LIMIT_LOCATION":
+                c.min_y *= scale
+                c.max_y *= scale
+            elif c.type == "TRANSFORM":
+                blink = c.subtarget == BLINK_CONTROL
+                c.from_min_y *= scale if blink else width_scale
+                c.from_max_y *= scale if blink else width_scale
+                if c.map_to == "LOCATION":
+                    for key in ("to_min_y", "to_max_y", "to_min_z", "to_max_z"):
+                        setattr(c, key, getattr(c, key) * (gap_scale if blink else width_scale))
+
+    pivot = Vector(rig["board_anchor"])
+    rotation = frame @ rig.data.bones[BOARD_BONE_NAME].matrix_local.to_3x3().transposed()
+    activate(context, rig, "EDIT")
+    edit = rig.data.edit_bones
+    for name in _unused_handles(armature):
+        edit.remove(edit[name])
+    for bone in edit:
+        length = bone.length
+        matrix = rotation.to_4x4() @ bone.matrix
+        matrix.translation = center + rotation @ (bone.head - pivot) * scale
+        bone.matrix = matrix
+        bone.length = length * scale
+    for target in _targets(armature):
+        name = MCH_NAMES[target]
+        edit[name].translate(bones[target].head_local - edit[name].head)
+
+
+def _install_board(context, armature, state):
+    unused = _unused_handles(armature)
+    generated = [name for name in SETUP_BONES if name not in unused]
+    controls = [name for name in CONTROL_BONES if name not in unused]
+    join_template(state, "BA_Face_Controls", generated, controls, 39, _fit_face_template, placeholders=unused)
+    targets = _targets(armature)
+    activate(context, armature, "EDIT")
+    edit = armature.data.edit_bones
+    edit[BOARD_BONE_NAME].parent = edit["Bip001 eye_L"].parent
+    for target, control in targets.items():
+        original = edit[target]
+        mechanism = edit[MCH_NAMES[target]]
+        mechanism.parent = original.parent
+        parent = original.parent.name if original.parent else None
+        edit[control].parent = edit[BROW_PARENT.get(control, FACE_TARGETS.get(parent, BOARD_BONE_NAME))]
+        original.use_connect = False
+        original.parent = mechanism
+    bpy.ops.object.mode_set(mode="OBJECT")
+    verify_links(context, armature, generated)
+
+
 def _build_board(context, armature, state):
+    """Upgrade pre-mechanism boards in place, keeping edited control positions."""
     layout = panel_layout(armature)
-    original_parents = {target: _original_parent(armature, target) for target in FACE_TARGETS}
-    for target in FACE_TARGETS:
+    targets = _targets(armature)
+    original_parents = {target: _original_parent(armature, target) for target in targets}
+    for target in targets:
         constraints = armature.pose.bones[target].constraints
         removed = [(list(constraints).index(c), c.type, constraint_state(c)[1])
                    for c in _legacy_constraints(armature, target)]
@@ -887,9 +986,9 @@ def _build_board(context, armature, state):
     _create_bone(armature, state, BOARD_BONE_NAME,
                  {"head": layout["center"], "frame": layout["frame"], "length": layout["span"] * 0.22},
                  layout["parent"])
-    for control in GENERATED_NAMES:
+    for control in targets.values():
         _create_bone(armature, state, control, layout["specs"][control], BOARD_BONE_NAME)
-    for target, control in FACE_TARGETS.items():
+    for target, control in targets.items():
         parent = FACE_TARGETS.get(original_parents[target], BOARD_BONE_NAME)
         armature.data.edit_bones[control].parent = armature.data.edit_bones[parent]
         original = armature.data.edit_bones[target]
@@ -898,7 +997,7 @@ def _build_board(context, armature, state):
         original.use_connect = False
         original.parent = armature.data.edit_bones[MCH_NAMES[target]]
     bpy.ops.object.mode_set(mode="OBJECT")
-    for target, control in FACE_TARGETS.items():
+    for target, control in targets.items():
         _add_copy(armature, state, MCH_NAMES[target], control, CONSTRAINT_NAME)
     _configure_controls(context, armature, state, layout)
     organize_controls(armature)
@@ -912,6 +1011,11 @@ def _blink_upgrade_would_move_brows(armature, setup):
 
 def generate_face_controls(context, armature, *, complete_eyelids=True):
     validate_editable(context, armature)
+    changed = _generate_face_controls(context, armature, complete_eyelids)
+    return follow.ensure(context, armature, BOARD_BONE_NAME) or changed
+
+
+def _generate_face_controls(context, armature, complete_eyelids):
     validate_targets(armature)
     setup = None
     upgrade_grid = False
@@ -932,7 +1036,12 @@ def generate_face_controls(context, armature, *, complete_eyelids=True):
     state = FaceBuildState(context, armature)
     try:
         if setup is None:
-            _build_board(context, armature, state)
+            legacy = (any(name in armature.data.bones for name in CONTROL_BONES)
+                      or any(_legacy_constraints(armature, name) for name in _targets(armature)))
+            if legacy or not complete_eyelids:
+                _build_board(context, armature, state)
+            else:
+                _install_board(context, armature, state)
             setup = capture_setup(armature)
         elif upgrade_grid:
             board = armature.pose.bones[BOARD_BONE_NAME]
@@ -944,7 +1053,7 @@ def generate_face_controls(context, armature, *, complete_eyelids=True):
             _complete_eyelids(armature, state, setup["missing_eyelids"])
         context.view_layer.update()
         changed = [name for name, matrix in state.target_matrices.items()
-                   if _matrix_error(matrix, armature.pose.bones[name].matrix) > 0.00005]
+                   if _matrix_error(matrix, armature.pose.bones[name].matrix) > POSE_TOLERANCE]
         if changed:
             raise FaceControlError("Setup would change the existing facial pose: " + ", ".join(changed))
         verified = capture_setup(armature)
@@ -958,12 +1067,7 @@ def generate_face_controls(context, armature, *, complete_eyelids=True):
             raise FaceControlError("Eyelid setup incomplete")
         state.restore_context()
     except Exception as exc:
-        errors = []
-        for recover in (state.rollback, state.restore_context):
-            try:
-                recover()
-            except Exception as recovery_exc:
-                errors.append(str(recovery_exc))
+        errors = state.recover()
         if errors:
             raise FaceControlRecoveryError("Face-control setup recovery incomplete: " + "; ".join(errors)) from exc
         raise FaceControlError(f"Face-control setup failed: {exc}; original data restored") from exc
@@ -985,10 +1089,8 @@ def restore_migrated_controls(context, armature, setup):
         for prop, value in values.items():
             setattr(c, prop, armature if prop == "target" and value == setup["source"] else value)
     organize_controls(armature)
-    for name in CONTROL_BONES:
-        if not armature.data.bones.get(name):
-            continue
-        _set_bone_color(armature.pose.bones[name], "board" if name == BOARD_BONE_NAME else _role_for_control(name))
+    copy_colors(setup["source"], armature, SETUP_BONES)
+    follow.ensure(context, armature, BOARD_BONE_NAME, setup["follow"])
     context.view_layer.update()
     # Migrating a posed legacy board must not change its current expression.
     if _blink_upgrade_would_move_brows(armature, setup):
